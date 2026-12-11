@@ -5,7 +5,9 @@
 #   docker compose ps                     # 查看健康状态
 #   curl http://localhost:8080/health     # 健康检查
 #   docker compose logs -f plotter-api   # 查看日志
-#   docker compose --profile test run --rm selftest   # 运行端到端故事线自检
+#   docker compose --profile test run --rm selftest        # 故事线端到端自检
+#   docker compose --profile test run --rm pack-selftest   # 联版二进制包自检
+#   docker compose --profile test run --rm pack-rss        # 坏包风暴 RSS 压力
 #   docker compose down                   # 停止并移除容器
 #
 services:
@@ -47,4 +49,33 @@ services:
       BASE_URL: "http://plotter-api:8080"
     entrypoint: ["python", "scripts/selftest.py",
                  "--base-url", "http://plotter-api:8080"]
+    restart: "no"
+
+  # 可选：联版二进制包 HTTP 自检（打包/纸张导出/导入往返/九类坏包零入队/互通）。
+  # 运行：docker compose --profile test run --rm pack-selftest
+  pack-selftest:
+    image: plotter-troubleshoot-api:1.0
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: plotter-troubleshoot-pack-selftest
+    profiles: ["test"]
+    depends_on:
+      plotter-api:
+        condition: service_healthy
+    entrypoint: ["python", "scripts/pack_selftest.py",
+                 "--base-url", "http://plotter-api:8080"]
+    restart: "no"
+
+  # 可选：坏包风暴 RSS 压力（容器内自起一个 127.0.0.1 随机端口的干净服务）。
+  # 运行：docker compose --profile test run --rm pack-rss
+  pack-rss:
+    image: plotter-troubleshoot-api:1.0
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: plotter-troubleshoot-pack-rss
+    profiles: ["test"]
+    entrypoint: ["python", "scripts/pack_rss_stress.py",
+                 "--rounds", "300", "--workers", "6"]
     restart: "no"

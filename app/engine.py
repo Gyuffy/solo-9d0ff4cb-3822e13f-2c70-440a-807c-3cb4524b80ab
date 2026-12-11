@@ -26,6 +26,13 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
+from .packfmt import (
+    PackDocument,
+    PackError,
+    PackSheet,
+    PackStroke,
+)
+
 
 # --------------------------------------------------------------------------- #
 # 基础工具
@@ -35,6 +42,38 @@ def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace(
         "+00:00", "Z"
     )
+
+
+def read_rss_kb() -> Tuple[Optional[int], Optional[int]]:
+    """从 /proc/self/status 读取当前 RSS 与历史峰值 HWM（KB）；非 Linux 返回 None。"""
+    rss = hwm = None
+    try:
+        with open("/proc/self/status", "r", encoding="ascii") as fh:
+            for line in fh:
+                if line.startswith("VmRSS:"):
+                    rss = int(line.split()[1])
+                elif line.startswith("VmHWM:"):
+                    hwm = int(line.split()[1])
+                if rss is not None and hwm is not None:
+                    break
+    except OSError:
+        pass
+    return rss, hwm
+
+
+def build_strokes(raw_strokes: Any) -> List["Stroke"]:
+    """把 JSON/包展开后的原始笔画数组归一为 :class:`Stroke` 列表。"""
+    if not isinstance(raw_strokes, list) or not raw_strokes:
+        raise ValueError("strokes 必须是非空数组，每笔含起止坐标")
+    return [
+        Stroke(index=i, stroke_id=f"st-{i:02d}", **normalize_stroke(raw, i))
+        for i, raw in enumerate(raw_strokes)
+    ]
+
+
+def strokes_signature(strokes: List["Stroke"]) -> Tuple[Tuple[float, float, float, float], ...]:
+    """笔画坐标的逐位签名，用于判定"同号同笔 / 同号异笔"。"""
+    return tuple((s.x1, s.y1, s.x2, s.y2) for s in strokes)
 
 
 def short_id(prefix: str) -> str:
@@ -608,14 +647,7 @@ class Engine:
                origin_job_id: Optional[str] = None,
                redraw_reason: Optional[str] = None) -> Job:
         """按队列名提交图稿。payload 见 API 文档。"""
-        raw_strokes = payload.get("strokes")
-        if not isinstance(raw_strokes, list) or not raw_strokes:
-            raise ValueError("strokes 必须是非空数组，每笔含起止坐标")
-        strokes = [
-            Stroke(index=i, stroke_id=f"st-{i:02d}",
-                   **normalize_stroke(raw, i))
-            for i, raw in enumerate(raw_strokes)
-        ]
+        strokes = build_strokes(payload.get("strokes"))
 
         pause_after = payload.get("pause_after")
         pause_after_stroke_id = payload.get("pause_after_stroke_id")
@@ -634,70 +666,269 @@ class Engine:
 
         with self.cond:
             q = self._resolve_queue_locked(queue_name)
-            machine = self.machines[q.machine_id]
-
-            art_id = payload.get("artwork_id") or self._new_artwork_id_locked()
-            art_id = str(art_id)
-            if art_id in self.artworks:
-                art = self.artworks[art_id]
-            else:
-                art = Artwork(
-                    id=art_id,
-                    name=str(payload.get("name") or art_id),
-                    strokes=strokes,
-                    created_at=now_iso(),
-                )
-                self.artworks[art_id] = art
-
-            job = Job(
-                id=self._new_job_id_locked(),
-                artwork_id=art.id,
-                artwork_name=art.name,
-                queue_name=q.name,
-                machine_id=machine.id,
-                strokes=art.strokes,
-                created_at=now_iso(),
-                kind=kind,
-                origin_job_id=origin_job_id,
-                redraw_reason=redraw_reason,
+            art_id = str(payload.get("artwork_id") or self._new_artwork_id_locked())
+            name = str(payload.get("name") or art_id)
+            job = self._enqueue_locked(
+                q, art_id=art_id, name=name, strokes=strokes,
                 pause_after=pause_after,
                 pause_after_stroke_id=pause_after_stroke_id,
-            )
-
-            # 按当前模式分配目标纸（换纸屏障的起点）
-            if self.mode == "original":
-                pid = machine.shared_paper_id
-                paper = self.papers.get(pid) if pid else None
-                if paper is None:
-                    paper = self._create_paper_locked(
-                        machine, kind="shared",
-                        note="M1 原模式共享纸" if machine.id == "M1"
-                        else "M2 原模式共享纸")
-                    machine.shared_paper_id = paper.id
-                job.paper_id = paper.id
-                job.paper_epoch = paper.epoch
-            else:
-                paper = self._create_paper_locked(
-                    machine,
-                    kind="redraw" if kind == "redraw" else "job",
-                    job=job,
-                    note=("修复重画新纸（原笔序完整重画）" if kind == "redraw"
-                          else "修复隔离纸（一图稿一纸）"),
-                )
-                job.paper_id = paper.id
-                job.paper_epoch = paper.epoch
-
-            self.jobs[job.id] = job
-            machine.job_order.append(job.id)
-            self._log("job_submitted", {
-                "job_id": job.id, "artwork_id": art.id,
-                "queue": job.queue_name, "machine": machine.id,
-                "paper_id": job.paper_id, "mode": self.mode,
-                "kind": kind, "strokes": len(strokes),
-                "pause_after": pause_after,
-            })
+                kind=kind, origin_job_id=origin_job_id,
+                redraw_reason=redraw_reason, source="json-submit")
             self.cond.notify_all()
             return job
+
+    def _enqueue_locked(self, q: Queue, *, art_id: str, name: str,
+                        strokes: List[Stroke],
+                        pause_after: Optional[int] = None,
+                        pause_after_stroke_id: Optional[str] = None,
+                        kind: str = "normal",
+                        origin_job_id: Optional[str] = None,
+                        redraw_reason: Optional[str] = None,
+                        source: str = "json-submit") -> Job:
+        """创建/复用图稿、按当前模式分配纸张并登记作业（调用时持有 cond）。"""
+        machine = self.machines[q.machine_id]
+
+        art = self.artworks.get(art_id)
+        if art is None:
+            art = Artwork(
+                id=art_id,
+                name=name or art_id,
+                strokes=strokes,
+                created_at=now_iso(),
+            )
+            self.artworks[art_id] = art
+
+        job = Job(
+            id=self._new_job_id_locked(),
+            artwork_id=art.id,
+            artwork_name=art.name,
+            queue_name=q.name,
+            machine_id=machine.id,
+            strokes=art.strokes,
+            created_at=now_iso(),
+            kind=kind,
+            origin_job_id=origin_job_id,
+            redraw_reason=redraw_reason,
+            pause_after=pause_after,
+            pause_after_stroke_id=pause_after_stroke_id,
+        )
+
+        # 按当前模式分配目标纸（换纸屏障的起点）
+        if self.mode == "original":
+            pid = machine.shared_paper_id
+            paper = self.papers.get(pid) if pid else None
+            if paper is None:
+                paper = self._create_paper_locked(
+                    machine, kind="shared",
+                    note="M1 原模式共享纸" if machine.id == "M1"
+                    else "M2 原模式共享纸")
+                machine.shared_paper_id = paper.id
+            job.paper_id = paper.id
+            job.paper_epoch = paper.epoch
+        else:
+            paper = self._create_paper_locked(
+                machine,
+                kind="redraw" if kind == "redraw" else "job",
+                job=job,
+                note=("修复重画新纸（原笔序完整重画）" if kind == "redraw"
+                      else "修复隔离纸（一图稿一纸）"),
+            )
+            job.paper_id = paper.id
+            job.paper_epoch = paper.epoch
+
+        self.jobs[job.id] = job
+        machine.job_order.append(job.id)
+        self._log("job_submitted", {
+            "job_id": job.id, "artwork_id": art.id,
+            "queue": job.queue_name, "machine": machine.id,
+            "paper_id": job.paper_id, "mode": self.mode,
+            "kind": kind, "strokes": len(strokes),
+            "pause_after": pause_after, "source": source,
+        })
+        return job
+
+    # ------------------------------------------------------------------ #
+    # 二进制联版包导入 / 按纸导出
+    # ------------------------------------------------------------------ #
+
+    def import_package(self, doc: PackDocument, queue_name: str,
+                      pause_after: Optional[int] = None) -> Dict[str, Any]:
+        """把已通过全量校验的包按 sheet 顺序入队到指定队列。
+
+        原子性：所有"同号异笔"冲突检查都在同一把 cond 内、任何作业创建之前完成；
+        任一冲突即抛 :class:`PackError`，不创建任何作业、不改现态。
+        同 ``artwork_id`` 且坐标逐位一致时复用既有图稿（同号同笔复用）。
+        """
+        submissions = doc.expanded_submissions()
+        if not submissions:
+            raise PackError("pack_empty_package", "包内没有任何稿")
+
+        pa: Optional[int] = None
+        if pause_after is not None:
+            try:
+                pa = int(pause_after)
+            except (TypeError, ValueError) as exc:
+                raise PackError("pack_bad_pause_after",
+                                f"pause_after 必须是整数：{pause_after!r}") from exc
+            for sub in submissions:
+                n = len(sub["strokes"])
+                if not (0 <= pa < n):
+                    raise PackError(
+                        "pack_bad_pause_after",
+                        f"pause_after={pa} 超出稿 {sub['artwork_id']!r} 的笔画数 {n}"
+                        f"（合法范围 0..{n - 1}）")
+
+        # 锁外完成笔画对象归一（纯 CPU，不触碰引擎状态）
+        built: List[Tuple[Dict[str, Any], List[Stroke]]] = []
+        for sub in submissions:
+            try:
+                strokes = build_strokes(sub["strokes"])
+            except ValueError as exc:
+                raise PackError("pack_bad_stroke", str(exc)) from exc
+            built.append((sub, strokes))
+
+        with self.cond:
+            q = self._resolve_queue_locked(queue_name)
+            machine = self.machines[q.machine_id]
+
+            # ---- 原子预检：包内/与现态的同号异笔冲突，先于一切创建 ----
+            seen_in_package: Dict[str, Tuple[float, ...]] = {}
+            for sub, strokes in built:
+                aid = sub["artwork_id"]
+                sig = strokes_signature(strokes)
+                if aid in seen_in_package and seen_in_package[aid] != sig:
+                    raise PackError(
+                        "pack_duplicate_artwork_conflict",
+                        f"包内 artwork_id {aid!r} 同号异笔，整包拒绝（零入队）")
+                seen_in_package.setdefault(aid, sig)
+                existing = self.artworks.get(aid)
+                if existing is not None and \
+                        strokes_signature(existing.strokes) != sig:
+                    raise PackError(
+                        "pack_duplicate_artwork_conflict",
+                        f"artwork_id {aid!r} 在服务中已存在但笔序坐标不同"
+                        "（同号异笔），整包拒绝（零入队，现态不变）")
+
+            imported: List[Dict[str, Any]] = []
+            reused: List[str] = []
+            for sub, strokes in built:
+                aid = sub["artwork_id"]
+                name = str(sub.get("name") or aid)
+                was_existing = aid in self.artworks
+                job = self._enqueue_locked(
+                    q, art_id=aid, name=name, strokes=strokes,
+                    pause_after=pa, source="pack-import")
+                imported.append({
+                    "job_id": job.id,
+                    "artwork_id": job.artwork_id,
+                    "name": job.artwork_name,
+                    "queue_name": job.queue_name,
+                    "machine_id": job.machine_id,
+                    "paper_id": job.paper_id,
+                    "paper_epoch": job.paper_epoch,
+                    "state": job.state,
+                    "kind": job.kind,
+                    "total_strokes": len(job.strokes),
+                    "pause_after": job.pause_after,
+                    "reused_artwork": was_existing,
+                })
+                if was_existing and aid not in reused:
+                    reused.append(aid)
+
+            self._log("pack_imported", {
+                "queue": q.name, "machine": machine.id,
+                "sheets": len(imported), "job_ids": [j["job_id"] for j in imported],
+                "reused_artwork_ids": reused, "pause_after": pa,
+            })
+            self.cond.notify_all()
+            return {
+                "ok": True,
+                "format": "PLT-PACK/1",
+                "queue_name": q.name,
+                "machine_id": machine.id,
+                "sheet_count": len(imported),
+                "enqueued": len(imported),
+                "pause_after": pa,
+                "reused_artwork_ids": reused,
+                "imported": imported,
+            }
+
+    def paper_pack_document(self, paper_id: str) -> Tuple[PackDocument, Dict[str, Any]]:
+        """按实际落笔台账把一张符合条件的纸导成单稿包文档。
+
+        条件（任一不满足即抛 :class:`PackError`，HTTP 映射 4xx）：
+        纸存在；非空（≥1 条落笔）；无串稿（纸上只有一个 artwork_id）；
+        未标废；绑定/贡献该纸的作业均已 ``done``。
+        """
+        with self.cond:
+            paper = self.papers.get(paper_id)
+            if paper is None:
+                raise KeyError(f"纸号 {paper_id!r} 不存在")
+
+            recs = [r for r in self.records if r.paper_id == paper_id]
+            if not recs:
+                raise PackError(
+                    "paper_empty",
+                    f"纸 {paper_id} 没有任何实际落笔记录，非空纸才能导出包", 409)
+
+            # 状态硬闸门：已标废的纸（通常即串稿处置后的纸）一律不可导出
+            if paper.status == "scrapped":
+                raise PackError(
+                    "paper_scrapped",
+                    f"纸 {paper_id} 已标废"
+                    f"（{paper.scrap_reason or '无原因'}），不能导出", 409)
+
+            art_order: List[str] = []
+            for r in recs:
+                if r.artwork_id not in art_order:
+                    art_order.append(r.artwork_id)
+            if len(art_order) > 1:
+                raise PackError(
+                    "paper_cross_draft",
+                    f"纸 {paper_id} 按落笔记录含 {len(art_order)} 个图稿 "
+                    f"{art_order}（无串稿条件不满足），不能导出", 409)
+
+            # 所有绑定到该纸、以及在该纸上留下落笔的作业都必须完结
+            bound_job_ids = {j.id for j in self.jobs.values()
+                             if j.paper_id == paper_id}
+            record_job_ids = {r.job_id for r in recs}
+            all_job_ids = sorted(bound_job_ids | record_job_ids)
+            unfinished: List[Dict[str, str]] = []
+            for jid in all_job_ids:
+                job = self.jobs.get(jid)
+                if job is None:
+                    unfinished.append({"job_id": jid, "state": "missing"})
+                elif job.state != "done":
+                    unfinished.append({"job_id": jid, "state": job.state})
+            if unfinished:
+                raise PackError(
+                    "paper_jobs_not_finished",
+                    f"纸 {paper_id} 上有作业尚未完结：{unfinished}", 409)
+
+            aid = art_order[0]
+            art = self.artworks.get(aid)
+            name = art.name if art is not None else aid
+            # 坐标严格取自落笔台账（按 seq 顺序），保证往返笔序坐标一致
+            strokes = [PackStroke(r.x1, r.y1, r.x2, r.y2) for r in recs]
+            sheet = PackSheet(
+                artwork_id=aid, name=name, role=1,
+                strokes=strokes,
+                coord_mode=0,  # 由 build_package 按数值自动选择 f64/i32
+            )
+            doc = PackDocument(sheets=[sheet], title=f"paper-export-{paper_id}")
+            meta = {
+                "format": "PLT-PACK/1",
+                "paper_id": paper_id,
+                "machine_id": paper.machine_id,
+                "paper_status": paper.status,
+                "paper_kind": paper.kind,
+                "artwork_id": aid,
+                "name": name,
+                "record_count": len(recs),
+                "job_ids": all_job_ids,
+                "exported_at": now_iso(),
+            }
+            return doc, meta
 
     # ------------------------------------------------------------------ #
     # 暂停 / 续画 / 取消
@@ -1316,6 +1547,7 @@ class Engine:
     # ------------------------------------------------------------------ #
 
     def health(self) -> Dict[str, Any]:
+        rss_kb, rss_hwm_kb = read_rss_kb()
         with self.cond:
             return {
                 "ok": True,
@@ -1328,6 +1560,9 @@ class Engine:
                 "machines": len(self.machines),
                 "queues": len(self.queues),
                 "records": len(self.records),
+                "jobs": len(self.jobs),
+                "rss_kb": rss_kb,
+                "rss_hwm_kb": rss_hwm_kb,
             }
 
     def state_summary(self) -> Dict[str, Any]:

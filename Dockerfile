@@ -14,6 +14,7 @@ WORKDIR /app
 COPY app ./app
 COPY scripts ./scripts
 COPY tests ./tests
+COPY samples ./samples
 COPY README.md ./README.md
 
 EXPOSE 8080

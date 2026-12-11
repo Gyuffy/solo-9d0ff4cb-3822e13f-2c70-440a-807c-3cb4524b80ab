@@ -1,0 +1,13 @@
+{
+  "file": "lianban_big_5000x50.pack",
+  "base_strokes": 5000,
+  "variant_count": 50,
+  "max_attached_per_variant": 5,
+  "bytes": 87719,
+  "kib": 85.66,
+  "limit_kib": 192,
+  "within_limit": true,
+  "inline_strokes": 5250,
+  "expanded_strokes": 255250,
+  "encoding": "PLT-PACK/1; integer coordinates use i32 mode"
+}

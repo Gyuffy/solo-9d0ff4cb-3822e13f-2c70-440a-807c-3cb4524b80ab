@@ -15,6 +15,16 @@ from urllib.parse import parse_qs, urlsplit
 
 from . import __version__
 from .engine import Engine, normalize_mode
+from .packfmt import (
+    PackError,
+    build_package,
+    parse_package,
+    package_info,
+    spec_to_document,
+)
+
+PACK_CONTENT_TYPE = "application/octet-stream"
+PACK_MEDIA_TYPE = "application/x-plotter-pack"
 
 
 CATALOG: Dict[str, Any] = {
@@ -41,6 +51,14 @@ CATALOG: Dict[str, Any] = {
          "body": {"strokes": [{"x1": 0, "y1": 0, "x2": 10, "y2": 0}], "pause_after": 1, "artwork_id": "可选", "name": "可选"},
          "desc": "按队列名提交图稿；pause_after 为零基笔画序号，画完该笔后暂停该作业"},
         {"method": "POST", "path": "/api/submit", "body": {"queue": "jia", "strokes": []}, "desc": "提交别名（queue 字段指定队列名）"},
+        {"method": "POST", "path": "/api/pack",
+         "body": {"base": {"artwork_id": "底版", "strokes": []},
+                  "variants": [{"artwork_id": "子稿", "dx": 120, "dy": 0, "strokes": []}]},
+         "desc": "把底版与多份平移子稿（可附裁切线等笔、或 direct 直传完整稿）编成 PLT-PACK/1 二进制包；默认返回 application/octet-stream，?encoding=base64 返回 JSON"},
+        {"method": "POST", "path": "/api/queues/{queue_name}/import",
+         "body": "原始二进制 PLT-PACK/1 包体（非 JSON）",
+         "query": "pause_after=k 可选，对每稿在第 k 笔落纸后暂停",
+         "desc": "解包并按 sheet 顺序入队；坏魔数/截断/越界/CRC/空稿/非有限坐标/超展开限/同号异笔均整包 4xx 零入队"},
         {"method": "GET", "path": "/api/jobs", "desc": "作业列表"},
         {"method": "GET", "path": "/api/jobs/{job_id}", "desc": "作业详情（含笔画、落笔记录、拦截事件）"},
         {"method": "POST", "path": "/api/jobs/{job_id}/pause-after", "body": {"stroke_index": 1}, "desc": "为作业武装'指定笔落纸后暂停'"},
@@ -49,6 +67,8 @@ CATALOG: Dict[str, Any] = {
         {"method": "POST", "path": "/api/jobs/{job_id}/cancel", "desc": "取消作业（剩余笔画由屏障拦截）"},
         {"method": "GET", "path": "/api/papers", "desc": "纸号列表与状态（active/complete/scrapped）"},
         {"method": "GET", "path": "/api/papers/{paper_id}", "desc": "纸张详情与全部落笔记录"},
+        {"method": "GET", "path": "/api/papers/{paper_id}/pack",
+         "desc": "按落笔台账把无串稿、未标废、作业均完结的非空纸导成 PLT-PACK/1 二进制包；不符返 404/409"},
         {"method": "GET", "path": "/api/records", "query": "machine_id/paper_id/job_id/artwork_id/limit", "desc": "实际落笔记录台账"},
         {"method": "GET", "path": "/api/blocked", "query": "job_id/paper_id", "desc": "换纸屏障拦截的旧排队笔画"},
         {"method": "GET", "path": "/api/artworks", "desc": "图稿清单"},
@@ -114,6 +134,45 @@ class ApiHandler(BaseHTTPRequestHandler):
         if not isinstance(data, dict):
             raise ValueError("请求体必须是 JSON 对象")
         return data
+
+    def _read_raw(self, max_bytes: int) -> bytes:
+        """读取二进制请求体；严格按 Content-Length，超限直接 413。"""
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError as exc:
+            raise PackError("pack_bad_request", "Content-Length 非法") from exc
+        if length <= 0:
+            raise PackError("pack_bad_request",
+                            "import 需要带 Content-Length 的二进制包体")
+        if length > max_bytes:
+            raise PackError(
+                "pack_too_large",
+                f"包体 {length} 字节超过上限 {max_bytes} 字节", 413)
+        raw = self.rfile.read(length)
+        if len(raw) != length:
+            raise PackError("pack_truncated",
+                            f"请求体读取截断：声明 {length}，实读 {len(raw)}")
+        return raw
+
+    def _send_bytes(self, status: int, data: bytes, *,
+                    content_type: str = PACK_CONTENT_TYPE,
+                    filename: Optional[str] = None,
+                    extra_headers: Optional[Dict[str, str]] = None) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("X-Pack-Format", "PLT-PACK/1")
+        if filename:
+            self.send_header(
+                "Content-Disposition",
+                f'attachment; filename="{filename}"')
+        for k, v in (extra_headers or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(data)
 
     def _query(self) -> Dict[str, str]:
         qs = parse_qs(urlsplit(self.path).query)
@@ -189,6 +248,29 @@ class ApiHandler(BaseHTTPRequestHandler):
             if path == "/api/papers":
                 self._send_json(200, {"ok": True, "papers": e.list_papers()})
                 return
+            m = re.fullmatch(r"/api/papers/([^/]+)/pack", path)
+            if m:
+                paper_id = m.group(1)
+                doc, meta = e.paper_pack_document(paper_id)
+                data = build_package(doc)
+                if q.get("encoding") == "base64":
+                    import base64
+                    self._send_json(200, {
+                        "ok": True, "format": "PLT-PACK/1", "meta": meta,
+                        "bytes": len(data),
+                        "package_b64": base64.b64encode(data).decode("ascii"),
+                    })
+                    return
+                self._send_bytes(
+                    200, data,
+                    filename=f"{paper_id}.pack",
+                    extra_headers={
+                        "X-Pack-Sheet-Count": "1",
+                        "X-Pack-Record-Count": str(meta["record_count"]),
+                        "X-Pack-Artwork-Id": meta["artwork_id"],
+                        "X-Pack-Media-Type": PACK_MEDIA_TYPE,
+                    })
+                return
             m = re.fullmatch(r"/api/papers/([^/]+)", path)
             if m:
                 self._send_json(200, {"ok": True, "paper": e.get_paper(m.group(1))})
@@ -231,6 +313,8 @@ class ApiHandler(BaseHTTPRequestHandler):
                 self._send_json(200, {"ok": True, "events": events})
                 return
             self._send_error(404, "not_found", f"路径 {path} 不存在；见 GET / 的接口目录")
+        except PackError as exc:
+            self._send_error(exc.status, exc.code, exc.message)
         except KeyError as exc:
             self._send_error(404, "not_found", str(exc).strip("'"))
         except ValueError as exc:
@@ -246,7 +330,58 @@ class ApiHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         try:
             path = urlsplit(self.path).path.rstrip("/") or "/"
+            q = self._query()
             e: Engine = self.engine
+
+            # ---- 二进制联版包：POST /api/pack（JSON 规格 -> 二进制包） ----
+            if path == "/api/pack":
+                body = self._read_json()
+                doc = spec_to_document(body)
+                data = build_package(doc)
+                info = package_info(data)
+                if q.get("encoding") == "base64":
+                    import base64
+                    self._send_json(200, {
+                        "ok": True,
+                        "format": "PLT-PACK/1",
+                        "bytes": len(data),
+                        "package_b64": base64.b64encode(data).decode("ascii"),
+                        "package": info,
+                    })
+                    return
+                self._send_bytes(
+                    200, data,
+                    filename=str(body.get("filename") or "lianban.pack"),
+                    extra_headers={
+                        "X-Pack-Sheet-Count": str(info["sheet_count"]),
+                        "X-Pack-Inline-Strokes": str(info["inline_stroke_count"]),
+                        "X-Pack-Expanded-Strokes": str(info["expanded_stroke_count"]),
+                        "X-Pack-Media-Type": PACK_MEDIA_TYPE,
+                    })
+                return
+
+            # ---- 二进制联版包导入：POST /api/queues/{name}/import ----
+            m = re.fullmatch(r"/api/queues/([^/]+)/import", path)
+            if m:
+                raw = self._read_raw(max_bytes=8 * 1024 * 1024)
+                doc = parse_package(raw)  # 全量校验；失败即 4xx，绝不入队
+                pause_raw = q.get("pause_after")
+                if pause_raw is None:
+                    pause_raw = self.headers.get("X-Pause-After")
+                pause_after: Optional[int] = None
+                if pause_raw not in (None, ""):
+                    try:
+                        pause_after = int(str(pause_raw).strip())
+                    except ValueError as exc:
+                        raise PackError(
+                            "pack_bad_pause_after",
+                            f"pause_after 必须是整数，收到 {pause_raw!r}") from exc
+                result = e.import_package(
+                    doc, m.group(1), pause_after=pause_after)
+                self._send_json(201, {"ok": True, "import": result,
+                                      "package": package_info(raw)})
+                return
+
             try:
                 body = self._read_json()
             except ValueError as exc:
@@ -366,6 +501,8 @@ class ApiHandler(BaseHTTPRequestHandler):
                 return
 
             self._send_error(404, "not_found", f"路径 {path} 不存在；见 GET / 的接口目录")
+        except PackError as exc:
+            self._send_error(exc.status, exc.code, exc.message)
         except KeyError as exc:
             self._send_error(404, "not_found", str(exc).strip("'"))
         except ValueError as exc:

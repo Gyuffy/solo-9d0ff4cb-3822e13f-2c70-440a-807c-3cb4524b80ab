@@ -11,7 +11,12 @@
    - 串稿纸标废，画在上面的每个图稿各用**新纸按原笔序完整重画一次**；
    - 换纸时仍在排队的旧笔画被 **paper epoch 屏障**拦截，绝不混进新图；
    - 修复后同机并发来稿，每稿各出一张干净图；
-5. **切回原模式**后，用全新稿可再次重现串笔（新纸号、新事件）。
+5. **切回原模式**后，用全新稿可再次重现串笔（新纸号、新事件）；
+6. **联版二进制包（PLT-PACK/1）**：`POST /api/pack` 把底版与多份平移子稿
+   （可附裁切线等笔或直传）编成紧凑二进制包；`GET /api/papers/{id}/pack`
+   按落笔把无串稿、未标废、作业均完结的非空纸导成同格式包；
+   `POST /api/queues/{name}/import` 解包按序入队、笔序坐标往返一致；
+   坏魔数/截断/越界/校验错/空稿/非有限坐标/超展开限/同号异笔整包 4xx 零入队。
 
 服务为 **Python 3.11 标准库零依赖**实现，可通过 **Docker Compose** 一键启动。
 
@@ -32,12 +37,29 @@ curl -s http://localhost:8080/health  # 健康检查
 - 健康检查：`GET http://localhost:8080/health`
 - 串稿诊断：`GET http://localhost:8080/api/diagnosis`
 
-运行内置的**端到端故事线自检**（容器内跑完整任务剧本，104 项断言）：
+运行内置的**端到端故事线自检**（容器内跑完整任务剧本，默认含重置共 104 项断言）：
 
 ```bash
 docker compose --profile test run --rm selftest
 # 或在宿主机直接跑（先启动服务）：
 python3 scripts/selftest.py --base-url http://localhost:8080
+```
+
+联版二进制包能力另有 **139 项 HTTP 断言**与 **RSS 坏包风暴压力**：
+
+```bash
+docker compose --profile test run --rm pack-selftest   # 打包/导包/往返/九类坏包/复用/互通
+docker compose --profile test run --rm pack-rss        # 修复模式首笔暂停 + 300 坏包风暴，RSS 增量 ≤32 MiB
+# 宿主机：
+python3 scripts/make_samples.py --check                # 生成 samples/ 全部合法/损坏/膨胀样包
+python3 scripts/pack_selftest.py --base-url http://localhost:8080
+python3 scripts/pack_rss_stress.py                     # 自起干净服务做 RSS 压力
+```
+
+一键全量验证（单元测试 19 项 + 故事线自检 + 联版包自检 + RSS 压力）：
+
+```bash
+bash scripts/verify.sh          # 默认 8080，可传端口：bash scripts/verify.sh 9000
 ```
 
 查看日志 / 停止：
@@ -57,11 +79,11 @@ cd /workspace          # 本仓库根目录
 python3 -m app.server  # 默认 0.0.0.0:8080；可用 PORT=9000 或 PORTS=8080,8000 覆盖
 ```
 
-一键验证（单元测试 + 启动服务 + 端到端自检）：
+一键验证（生成样包 + 单元测试 19 项 + 启动服务 + 故事线自检 + 联版包自检 + RSS 压力）：
 
 ```bash
 bash scripts/verify.sh          # 默认 8080，可传端口：bash scripts/verify.sh 9000
-python3 -m unittest discover -s tests -v   # 仅引擎单元测试（6 项）
+python3 -m unittest discover -s tests -v   # 全部单元测试（引擎 6 项 + 联版包 13 项）
 ```
 
 环境变量：
@@ -365,7 +387,166 @@ curl -s $B/api/diagnosis | python3 -m json.tool
 
 ---
 
-## 六、任务条款 → 实现对照
+## 六、联版二进制包（PLT-PACK/1）：打包 / 纸张导包 / 解包导入
+
+联版（imposition）常把一份**底版**平移成多份**异位子稿**并补裁切线；旧版只收
+单稿 JSON，无法收发二进制包。v1.1 新增一套零依赖二进制包格式与三个端点，
+格式实现集中在 `app/packfmt.py`，样包在 `samples/`。
+
+### 6.1 包格式（紧凑、严格、可往返）
+
+```
+文件 = Header(24B) || SheetRecords(body) || CRC32(4B, 小端)
+Header: magic="PLT-PACK"(8) version=u8(=1) flags=u8(=0)
+        sheet_count=u16  body_len=u32  expanded_strokes=u32  reserved=u32
+SheetRecord = u32 rec_len || content[rec_len]
+content = flags u8(bit0=有平移引用) || coord_mode u8(0=f64 / 1=i32)
+        || id_len u16 + artwork_id UTF-8
+        || name_len u16 + name UTF-8
+        || role u8(0 普通直传 / 1 底版 / 2 平移子稿)
+        [|| ref_index u16 || dx f64 || dy f64]     # 仅 flags bit0
+        || stroke_count u32
+        || 每笔 4 坐标：f64 模式 32 B/笔（IEEE double 逐位往返）；
+                        i32 模式 16 B/笔（整数且在 int32 范围时自动选用）
+CRC32 覆盖 Header+Body，末尾 4 字节小端；所有长度/索引都做有界检查。
+```
+
+平移子稿只在包里存 `ref 底版序号 + (dx,dy)` 与少量**附笔**（裁切线），
+展开顺序为「被引用底版按原笔序平移后的全部笔画 → 本稿自带附笔」。
+因此 5000 笔底版 + 50 份各附至多 5 笔的子稿，线上只需存 5250 笔显式坐标，
+样包 `samples/lianban_big_5000x50.pack` 仅 **87 719 B（85.7 KiB ≤ 192 KiB）**，
+展开后 255 250 笔。
+
+限制与拒绝类（全部返回 4xx，错误体仍是
+`{"ok":false,"error":{"code":"pack_...","message":...}}`）：
+
+| 坏情况 | 错误码 | 状态 |
+| --- | --- | --- |
+| 坏魔数 | `pack_bad_magic` | 400 |
+| 截断（头/记录/请求体） | `pack_truncated` | 400 |
+| 长度/索引越界、记录超长 | `pack_out_of_bounds` / `pack_stroke_limit` | 400 |
+| CRC 校验错 / 尾部多余字节 | `pack_checksum_mismatch` / `pack_trailing_bytes` | 400 |
+| 版本不支持 / 头标志非法 | `pack_unsupported_version` / `pack_bad_header` | 400 |
+| 空包 / 空稿（展开后 0 笔） | `pack_empty_package` / `pack_empty_draft` | 400 |
+| NaN/Inf 等非有限坐标、非法平移量 | `pack_non_finite_coordinate` | 400 |
+| 展开超 50 万笔（引用膨胀炸弹） | `pack_expansion_limit` | 400 |
+| 同 `artwork_id` 异笔（包内或与现态冲突） | `pack_duplicate_artwork_conflict` | 400 |
+| 包体超 8 MiB（导入）/ 解析上限 | `pack_too_large` | 413 |
+| `pause_after` 越界 | `pack_bad_pause_after` | 400 |
+
+**原子性**：导入先在纯函数层完整解析+跨稿校验，再在引擎同一把锁内做
+「与既有图稿的同号异笔预检 → 逐稿入队」；任何一类错误都在创建作业之前抛出，
+整包零入队，进程存活、在途运笔与现态不变。同 `artwork_id` 且坐标逐位一致时
+复用既有图稿（响应 `reused_artwork_ids`），仍按包内顺序各建一个作业。
+
+### 6.2 `POST /api/pack`：JSON 联版规格 → 二进制包
+
+请求体是 JSON 规格，成功返回 `200` 与二进制
+（`Content-Type: application/octet-stream`，魔数 `PLT-PACK`，
+响应头 `X-Pack-Sheet-Count / X-Pack-Expanded-Strokes / X-Pack-Media-Type`，
+`Content-Disposition: attachment; filename="lianban.pack"`）。
+加 `?encoding=base64` 则返回 JSON `{ok, bytes, package_b64, package:{...摘要}}`。
+
+规格支持三种写法（可混用）：
+
+```bash
+curl -s -X POST http://localhost:8080/api/pack \
+  -H 'Content-Type: application/json' \
+  -d @samples/lianban_spec.json -o lianban.pack
+```
+
+`lianban_spec.json` 的形态（`base` + `variants`，variant 默认引用底版 index 0）：
+
+```json
+{
+  "title": "本地联版样包",
+  "base": {"artwork_id": "lianban-base", "name": "联版底版",
+           "strokes": [[0,0,200,0], "..."]},
+  "variants": [
+    {"artwork_id": "lianban-v01", "name": "联版子稿-左上",
+     "dx": 240, "dy": 0,
+     "strokes": [[236,-6,246,-6], "...裁切线附笔..."]},
+    {"artwork_id": "lianban-v04-direct", "name": "直传子稿-独立稿",
+     "direct": true,
+     "strokes": [[0,0,40,0], "...完整直传稿..."]}
+  ]
+}
+```
+
+- 坐标接受与提交接口相同的三种写法（`x1/y1/x2/y2` 对象、`start/end`、四元数组）；
+- 平移量键名 `dx/dy`（别名 `offset_x/offset_y`、`shift_x/shift_y`、`tx/ty`）；
+- variant 给 `dx/dy` 即「底版平移 + 可选 `strokes` 附笔」；`"direct": true` 时
+  `strokes` 是该子稿的完整直传笔序，不引用底版；
+- 通用形态 `{"sheets": [{artwork_id, name, strokes, ref, dx, dy}]}` 中
+  `ref` 可为更早稿的序号或 `artwork_id`；顶层只有 `strokes` 时按单稿打包。
+
+### 6.3 `GET /api/papers/{id}/pack`：按落笔台账导成同格式包
+
+只依据**实际落笔记录**（`PenRecord` 按 seq 顺序）把一张纸导成单稿 PLT-PACK 包，
+坐标逐笔取自台账，保证与导入往返一致。纸张必须同时满足：
+
+1. 非空（≥1 条落笔）——否则 `409 paper_empty`；
+2. 无串稿（纸上只有一个 `artwork_id`）——否则 `409 paper_cross_draft`；
+3. 未标废（`status != scrapped`）——否则 `409 paper_scrapped`；
+4. 该纸绑定/贡献落笔的作业均为 `done`——否则 `409 paper_jobs_not_finished`；
+纸不存在返回 `404`。成功响应与 `/api/pack` 同为二进制包，
+文件名 `<paper_id>.pack`，并带 `X-Pack-Record-Count / X-Pack-Artwork-Id`。
+
+```bash
+curl -s http://localhost:8080/api/papers/P-M1-0003/pack -o P-M1-0003.pack
+# 也支持 ?encoding=base64
+```
+
+### 6.4 `POST /api/queues/{name}/import`：解包按序入队
+
+请求体就是 PLT-PACK 二进制包（`--data-binary`，建议
+`Content-Type: application/octet-stream`）；可选查询参数 `pause_after=k`
+（或请求头 `X-Pause-After`）对**每个**入队作业设置「第 k 笔落纸后暂停」，
+语义与单稿提交的 `pause_after` 一致（越界返回 `400 pack_bad_pause_after`）。
+队列不存在返回 `404`。成功 `201`：
+
+```json
+{"ok": true, "import": {"queue_name": "lianban", "machine_id": "M1",
+  "sheet_count": 5, "enqueued": 5, "pause_after": 0,
+  "reused_artwork_ids": [],
+  "imported": [{"job_id": "job-00007", "artwork_id": "lianban-base",
+                "paper_id": "P-M1-0005", "state": "queued",
+                "total_strokes": 12, "reused_artwork": false}, "..."]},
+ "package": {"format": "PLT-PACK/1", "sheet_count": 5,
+             "expanded_stroke_count": 65, "sheets": ["..."]}}
+```
+
+导入后的作业与普通提交完全同构：可暂停/续画/取消，可被
+`GET /api/diagnosis` 按落笔台账诊断（多稿同机共纸即串稿），
+可被 `/api/repair/enable` 标废+新纸原序重画，`POST /api/reset` 可清空重来。
+`scripts/pack_selftest.py` 覆盖「打包字节与样包一致 → 导入 → 逐笔坐标比对 →
+纸张导包 → 再导入二次往返 → 九类坏包零入队 → 冲突/复用 → 诊断/修复/重置互通」
+共 139 项断言。
+
+### 6.5 本地样包与体积 / RSS 指标
+
+`samples/` 内附确定性生成的样包（`python3 scripts/make_samples.py --check`
+可重新生成并自检全部坏包错误码）：
+
+- `lianban.pack` / `lianban_spec.json`：本地联版合法样包（底版 + 3 平移子稿
+  带裁切线 + 1 直传稿）；
+- `lianban_big_5000x50.pack`（+ `.meta.json`）：5000 笔底版派生 50 份异位子稿、
+  每份至多 5 笔附笔，**85.7 KiB ≤ 192 KiB**；
+- `corrupt_{bad_magic,truncated,checksum,out_of_bounds,version,empty_draft,
+  nonfinite,duplicate_id}.pack` 与 `bloat_expansion.pack`：九类损坏/膨胀样包。
+
+RSS 压力（`scripts/pack_rss_stress.py`，可 `--rounds/--workers`）：自起
+`PLOTTER_STROKE_DELAY_MS=0` 的干净服务 → 修复模式导入 `lianban.pack?pause_after=0`
+（5 个作业各在首笔后暂停，形成在途锚点）→ 6 线程连传 300 个坏包
+（九类样包 + 随机变异/截断/追加/垃圾字节）→ 采样 `/health` 的
+`rss_kb/rss_hwm_kb`。本机实测：300 请求 0.4 s、全部 4xx、无 5xx、无 Traceback，
+锚点作业始终 `paused/drawn_count=1`、落笔数不变，风暴后合法导入仍全部完成；
+**峰值 RSS 较空闲 +1.73 MiB、VmHWM +1.71 MiB，远低于 32 MiB 上限**。
+`GET /health` 新增 `rss_kb / rss_hwm_kb / jobs` 字段便于外部采样。
+
+---
+
+## 七、任务条款 → 实现对照
 
 | 任务要求 | 实现与验证 |
 | --- | --- |
@@ -382,35 +563,84 @@ curl -s $B/api/diagnosis | python3 -m json.tool
 | 换纸时排队旧笔画不混新图 | `paper_id+epoch+status` 屏障；旧作业 `superseded`，残留排队笔画被拦截并在 `/api/blocked` 留痕；新纸记录只含重画稿 |
 | 修复后同机并发来稿各一张干净图 | 修复模式一纸一稿；自检 D（暂停在途）+ E 并发，分别得 `P-M1-0004/0005`，记录严格只含本稿；另有 8 作业并发压测通过 |
 | 切回原模式新稿重现串笔 | `POST /api/mode original` 新装共享纸 `P-M1-0006`；A2/B2 产生新事件 `X-P-M1-0006`，首串 `(5,5)` |
-| Docker Compose 启动 | `Dockerfile`（python:3.11-slim，零 pip 依赖）+ `docker-compose.yml`（健康检查 + 可选 selftest profile） |
+| Docker Compose 启动 | `Dockerfile`（python:3.11-slim，零 pip 依赖，COPY app/scripts/tests/samples）+ `docker-compose.yml`（健康检查 + selftest/pack-selftest/pack-rss 三个 test profile） |
+| 底版+多份平移子稿编成二进制包 | `POST /api/pack`（JSON 规格 → PLT-PACK/1 二进制；ref+平移紧凑存储、i32/f64 坐标、CRC32）；`app/packfmt.py` |
+| 按落笔导出合格纸为同格式包 | `GET /api/papers/{id}/pack`：非空/无串稿/未标废/作业均 done 四条件，否则 404/409 + 稳定错误码；坐标取自落笔台账 |
+| 解包按序入队、往返笔序坐标一致 | `POST /api/queues/{name}/import`（可选 `pause_after`）；`pack_selftest.py` 139 项断言逐笔比对，纸包可二次往返 |
+| 九类坏包整包 4xx 零入队 | 坏魔数/截断/越界/CRC/空稿/非有限坐标/超展开限/同号异笔（含与现态冲突）全部在入队前拒绝；同号同笔复用；单元测试 + HTTP 风暴验证计数不变 |
+| 互通诊断、修复与重置 | 导入包作业与普通作业同构；pack_selftest 第 8 阶段验证 5 个联版稿被诊断为串稿、修复生成 5 张重画纸且全部 done、reset 恢复种子拓扑 |
+| 本地联版与损坏、膨胀样包 | `samples/`：`lianban.pack`、`lianban_spec.json`、`lianban_big_5000x50.pack`（85.7 KiB）、8 个 `corrupt_*`、`bloat_expansion.pack`；`scripts/make_samples.py --check` 再生并校验 |
+| 5000×50 包 ≤192 KiB | ref 平移引用 + i32 坐标：87 719 B（85.7 KiB），展开 255 250 笔；`tests/test_pack.py` 与 pack_selftest 双重断言 |
+| 坏包风暴 RSS 增量 ≤32 MiB | `scripts/pack_rss_stress.py`：修复模式首笔暂停锚点 + 300 坏包/6 线程；实测峰值 RSS +1.73 MiB、HWM +1.71 MiB，无 5xx/Traceback，锚点状态不变 |
 
-## 七、目录结构
+## 八、目录结构
 
 ```
 /workspace
-├── Dockerfile                  # 零依赖 Python 镜像
-├── docker-compose.yml          # plotter-api 服务 + 可选 selftest 自检容器
+├── Dockerfile                  # 零依赖 Python 镜像（COPY app/scripts/tests/samples）
+├── docker-compose.yml          # plotter-api + selftest/pack-selftest/pack-rss 可选 profile
 ├── .dockerignore
 ├── README.md                    # 本文件
 ├── app/
-│   ├── __init__.py
-│   ├── engine.py               # 领域模型、调度器、落笔台账、诊断、修复/屏障
-│   ├── api.py                  # 标准库 HTTP 路由与 JSON 协议
+│   ├── __init__.py             # 版本 1.1.0
+│   ├── engine.py               # 领域模型、调度器、落笔台账、诊断、修复/屏障、包导入/纸张导包
+│   ├── packfmt.py              # PLT-PACK/1 二进制格式：编码、严格解包、校验、JSON 规格映射
+│   ├── api.py                  # 标准库 HTTP 路由与 JSON/二进制协议
 │   └── server.py               # 入口（端口/信号/优雅停止）
+├── samples/                    # 联版与损坏/膨胀样包（说明见 samples/README.md）
+│   ├── lianban_spec.json       # 小联版 JSON 规格
+│   ├── lianban.pack            # 本地联版合法包（775 B，5 稿展开 65 笔）
+│   ├── lianban_big_5000x50.pack# 5000 底版×50 子稿性能包（87 719 B ≈ 85.7 KiB ≤ 192 KiB）
+│   ├── lianban_big.meta.json
+│   ├── corrupt_*.pack          # 8 个损坏样包（魔数/截断/CRC/越界/版本/空稿/NaN/同号异笔）
+│   └── bloat_expansion.pack    # 引用展开炸弹（超展开限）
 ├── scripts/
-│   ├── selftest.py             # 端到端故事线自检（104 项断言，标准库）
-│   └── verify.sh               # 单元测试 + 起服务 + 自检 一键脚本
+│   ├── selftest.py             # 故事线端到端自检（104 项断言，标准库）
+│   ├── pack_fixtures.py        # 小联版 / 5000×50 权威规格夹具
+│   ├── make_samples.py         # 确定性生成 samples/ 并 --check 全部坏包错误码
+│   ├── pack_selftest.py        # 联版包 HTTP 自检（139 项断言）
+│   ├── pack_rss_stress.py      # 坏包风暴 RSS 压力（自起服务，32 MiB 预算）
+│   └── verify.sh               # 一键：样包+单测+服务+两类自检+RSS 压力
 └── tests/
     ├── __init__.py
-    └── test_engine.py          # 引擎单元测试（6 项）
+    ├── test_engine.py          # 引擎单元测试（6 项）
+    └── test_pack.py            # 包格式/原子导入/导包资格单元测试（13 项）
 ```
 
-## 八、已执行的验证
+## 九、已执行的验证
 
-- `python3 -m unittest discover -s tests`：**6/6 通过**（串稿诊断、修复重画、屏障拦截、M2 原纸续画、切回重现、重置、末笔暂停边界）。
-- `python3 scripts/selftest.py`（对真实 HTTP 服务、默认 20ms 运笔节奏）：**104/104 断言通过**，覆盖任务书全部条款。
-- 并发压测：修复模式下 8 个作业（6 个同打 M1 的 jia/yi、2 个 M2）同时提交并伴随诊断/状态轮询：8 张纸互不相同且各含本稿 5 笔、坐标顺序全对，0 拦截、0 串稿。
-- 服务日志无 Traceback；`docker compose config` 所需 YAML 与 Dockerfile 按 Compose v2 规范编写（本沙箱无 docker CLI，未在本机执行构建；镜像构建不执行任何 pip 安装，仅复制源码）。
+- `python3 -m unittest discover -s tests`：**19/19 通过**（引擎 6 项 +
+  包格式 f64/i32 往返、平移展开、九类坏包错误码、随仓样包一致性、原子导入零入队、
+  同号同笔复用、纸张导出四资格 13 项）。
+- `python3 scripts/selftest.py`（对真实 HTTP 服务、默认 20ms 运笔节奏；
+  `verify.sh` 默认先重置）：**104/104 断言通过**，覆盖原任务书全部条款
+  （`--no-reset` 时为 103 项，少一条重置断言）。
+- `python3 scripts/pack_selftest.py`（对真实 HTTP 服务）：
+  **139/139 断言通过**：`/api/pack` 产物与 `samples/lianban.pack`、
+  `lianban_big_5000x50.pack` 逐字节一致，base64 通道可用；大规格 HTTP 响应
+  87 719 B ≤ 192 KiB；导入按序入队、逐笔坐标与 stroke_index 全对；
+  纸张导包并二次导入往返；空/串稿/标废/未完结/不存在五类 4xx 与稳定错误码；
+  9 个坏样包 + 24 个随机变异 + 空体全部 4xx，作业数与落笔数零增长；
+  同号异笔与现态冲突整包拒绝且原稿不变、同号同笔复用；导入包贯通诊断→修复→重置。
+- `python3 scripts/make_samples.py --check`：11 个样包全部符合预期
+  （2 个合法包解析通过；9 个坏包分别命中
+  `pack_bad_magic/pack_truncated/pack_checksum_mismatch/pack_out_of_bounds/
+  pack_unsupported_version/pack_empty_draft/pack_non_finite_coordinate/
+  pack_duplicate_artwork_conflict/pack_expansion_limit`）。
+- `python3 scripts/pack_rss_stress.py`：修复模式首笔暂停锚点 + 300 坏包/6 线程，
+  0.4 s 完成，全 4xx、0 个 5xx、服务日志无 Traceback；峰值 RSS 较空闲
+  **+1.73 MiB**、VmHWM **+1.71 MiB**（上限 32 MiB）；锚点始终
+  `paused/drawn_count=1`、记录数不变；风暴后合法导入 5 作业全部完成；
+  自起子进程被优雅回收。
+- 原有并发压测结论保持有效：修复模式下 8 个作业并发，8 张纸互不相同且各含本稿
+  5 笔、坐标顺序全对，0 拦截、0 串稿。
+- 服务日志无 Traceback；Dockerfile（python:3.11-slim，零 pip 依赖，构建只复制
+  源码与样包）与 docker-compose.yml（含三个 test profile 容器）按 Compose v2
+  规范编写。本沙箱无 docker CLI，未在本机执行镜像构建；所有 Python 均在
+  Python 3.11.2 直接运行验证。
 
-> 设计说明：服务状态为**进程内内存态**（模拟设备的合理选择）；`POST /api/reset` 可随时恢复初始拓扑。
-> 若验证器需要固定时序，可设置 `PLOTTER_STROKE_DELAY_MS=0` 加快运笔，暂停钩子保证关键交错点确定性。
+> 设计说明：服务状态为**进程内内存态**（模拟设备的合理选择）；`POST /api/reset`
+> 可随时恢复初始拓扑。PLT-PACK/1 是自描述、带 CRC32 与严格边界检查的开放格式，
+> 第三方可直接用 `app/packfmt.py` 或按 `samples/README.md` 的帧规范独立编解码。
+> 若验证器需要固定时序，可设置 `PLOTTER_STROKE_DELAY_MS=0` 加快运笔，
+> 暂停钩子保证关键交错点确定性。
